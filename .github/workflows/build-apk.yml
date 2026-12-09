@@ -22,11 +22,39 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: 3. Install Dependensi Web & Capacitor
+      - name: 3. Install Dependensi & Build Web + Suntik Patch Offline
         run: |
           npm install --legacy-peer-deps
           npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
           npm run build
+          python3 - << 'EOF'
+          import os
+          index_path = "dist/index.html"
+          if os.path.exists(index_path):
+              with open(index_path, "r", encoding="utf-8") as f:
+                  html = f.read()
+              offline_patch = """
+              <script>
+              (function() {
+                // Paksa WebRTC jalan murni lokal tanpa STUN saat tidak ada internet
+                const OrigRTC = window.RTCPeerConnection;
+                if (OrigRTC) {
+                  window.RTCPeerConnection = function(config, constraints) {
+                    if (!navigator.onLine && config && config.iceServers) {
+                      config = Object.assign({}, config, { iceServers: [] });
+                    }
+                    return new OrigRTC(config, constraints);
+                  };
+                  window.RTCPeerConnection.prototype = OrigRTC.prototype;
+                }
+              })();
+              </script>
+              """
+              html = html.replace("<head>", "<head>" + offline_patch, 1)
+              with open(index_path, "w", encoding="utf-8") as f:
+                  f.write(html)
+              print("Patch WebRTC Offline berhasil disuntikkan ke dist/index.html!")
+          EOF
 
       - name: 4. Inisialisasi Platform Android Capacitor
         run: |
@@ -45,7 +73,7 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: 5. Suntikkan Kode Native Hybrid (Auto-Connect Hotspot Tanpa Internet)
+      - name: 5. Suntikkan Kode Native Hybrid (Active UDP Beacon + Local WS)
         run: |
           pip install pillow
           python3 - << 'EOF'
@@ -247,7 +275,7 @@ jobs:
           with open(os.path.join(java_dir, "PTTForegroundService.java"), "w") as f:
               f.write(service_java)
 
-          # F. Buat MainActivity.java dengan LinkProperties Gateway Auto-Discovery
+          # F. Buat MainActivity.java dengan Active UDP Beacon & MulticastLock
           main_java = f'''package {pkg_name};
 
           import android.Manifest;
@@ -260,6 +288,7 @@ jobs:
           import android.net.NetworkCapabilities;
           import android.net.NetworkRequest;
           import android.net.RouteInfo;
+          import android.net.wifi.WifiManager;
           import android.os.Build;
           import android.os.Bundle;
           import android.webkit.JavascriptInterface;
@@ -280,6 +309,7 @@ jobs:
           import java.net.Inet4Address;
           import java.net.InetAddress;
           import java.net.InetSocketAddress;
+          import java.net.InterfaceAddress;
           import java.net.NetworkInterface;
           import java.util.Collections;
           import java.util.List;
@@ -287,14 +317,27 @@ jobs:
           public class MainActivity extends BridgeActivity {{
               private LocalSignalingServer localWsServer;
               private DatagramSocket udpSocket;
+              private WifiManager.MulticastLock multicastLock;
               private boolean isUdpRunning = false;
 
               @Override
               public void onCreate(Bundle savedInstanceState) {{
                   super.onCreate(savedInstanceState);
                   requestTacticalPermissions();
+                  acquireMulticastLock();
                   bindProcessToWifi();
                   setupWebViewBridge();
+              }}
+
+              private void acquireMulticastLock() {{
+                  try {{
+                      WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                      if (wm != null) {{
+                          multicastLock = wm.createMulticastLock("TacticalPTT::MulticastLock");
+                          multicastLock.setReferenceCounted(true);
+                          multicastLock.acquire();
+                      }}
+                  }} catch (Exception ignored) {{}}
               }}
 
               private void bindProcessToWifi() {{
@@ -360,7 +403,7 @@ jobs:
                           localWsServer = new LocalSignalingServer(new InetSocketAddress("0.0.0.0", targetWsPort));
                           localWsServer.setReuseAddr(true);
                           localWsServer.start();
-                          startUdpResponder(targetUdpPort);
+                          startMasterBeacon(targetUdpPort);
                           return getLocalIpAddress();
                       }} catch (Exception e) {{
                           return "ERR:" + e.getMessage();
@@ -369,7 +412,20 @@ jobs:
 
                   @JavascriptInterface
                   public String discoverMasterIp() {{
-                      // Metode 1: Baca langsung IP Gateway Wi-Fi via LinkProperties (Akurat di Android 10-15)
+                      try (DatagramSocket socket = new DatagramSocket(8888)) {{
+                          socket.setReuseAddress(true);
+                          socket.setBroadcast(true);
+                          socket.setSoTimeout(2200);
+                          byte[] recvBuf = new byte[256];
+                          DatagramPacket packet = new DatagramPacket(recvBuf, recvBuf.length);
+                          socket.receive(packet);
+                          String msg = new String(packet.getData(), 0, packet.getLength()).trim();
+                          if (msg.startsWith("MASTER_IP:")) {{
+                              return msg.replace("MASTER_IP:", "");
+                          }}
+                          return packet.getAddress().getHostAddress();
+                      }} catch (Exception ignored) {{}}
+
                       try {{
                           ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
                           if (cm != null) {{
@@ -389,24 +445,6 @@ jobs:
                                       }}
                                   }}
                               }}
-                          }}
-                      }} catch (Exception ignored) {{}}
-
-                      // Metode 2: UDP Broadcast jika memakai Router Wi-Fi terpisah
-                      try (DatagramSocket socket = new DatagramSocket()) {{
-                          socket.setBroadcast(true);
-                          socket.setSoTimeout(1500);
-                          byte[] sendData = "DISKOMLEK_NET_PING".getBytes();
-                          DatagramPacket sendPacket = new DatagramPacket(
-                                  sendData, sendData.length, InetAddress.getByName("255.255.255.255"), 8888);
-                          socket.send(sendPacket);
-
-                          byte[] recvBuf = new byte[256];
-                          DatagramPacket receivePacket = new DatagramPacket(recvBuf, recvBuf.length);
-                          socket.receive(receivePacket);
-                          String reply = new String(receivePacket.getData(), 0, receivePacket.getLength()).trim();
-                          if (reply.startsWith("MASTER_IP:")) {{
-                              return reply.replace("MASTER_IP:", "");
                           }}
                       }} catch (Exception ignored) {{}}
 
@@ -434,24 +472,32 @@ jobs:
                   }}
               }}
 
-              private void startUdpResponder(final int port) {{
+              private void startMasterBeacon(final int port) {{
                   isUdpRunning = true;
                   new Thread(() -> {{
                       try {{
-                          udpSocket = new DatagramSocket(port, InetAddress.getByName("0.0.0.0"));
+                          udpSocket = new DatagramSocket();
                           udpSocket.setBroadcast(true);
-                          byte[] buf = new byte[256];
                           while (isUdpRunning) {{
-                              DatagramPacket packet = new DatagramPacket(buf, buf.length);
-                              udpSocket.receive(packet);
-                              String msg = new String(packet.getData(), 0, packet.getLength()).trim();
-                              if ("DISKOMLEK_NET_PING".equals(msg)) {{
-                                  String myIp = "MASTER_IP:" + getLocalIpAddress();
-                                  byte[] reply = myIp.getBytes();
-                                  DatagramPacket replyPacket = new DatagramPacket(
-                                          reply, reply.length, packet.getAddress(), packet.getPort());
-                                  udpSocket.send(replyPacket);
+                              String myIp = getLocalIpAddress();
+                              byte[] data = ("MASTER_IP:" + myIp).getBytes();
+                              try {{
+                                  udpSocket.send(new DatagramPacket(data, data.length, InetAddress.getByName("255.255.255.255"), port));
+                              }} catch (Exception ignored) {{}}
+
+                              List<NetworkInterface> interfaces = Collections.list(NetworkInterface.getNetworkInterfaces());
+                              for (NetworkInterface intf : interfaces) {{
+                                  if (intf.isLoopback() || !intf.isUp()) continue;
+                                  for (InterfaceAddress ifAddr : intf.getInterfaceAddresses()) {{
+                                      InetAddress bcast = ifAddr.getBroadcast();
+                                      if (bcast != null) {{
+                                          try {{
+                                              udpSocket.send(new DatagramPacket(data, data.length, bcast, port));
+                                          }} catch (Exception ignored) {{}}
+                                      }}
+                                  }}
                               }}
+                              Thread.sleep(1000);
                           }}
                       }} catch (Exception ignored) {{}}
                   }}).start();
@@ -517,6 +563,7 @@ jobs:
               @Override
               public void onDestroy() {{
                   stopLocalServers();
+                  if (multicastLock != null && multicastLock.isHeld()) multicastLock.release();
                   super.onDestroy();
               }}
           }}
@@ -524,7 +571,7 @@ jobs:
           with open(main_activity_path, "w") as f:
               f.write(main_java)
 
-          print("Suntik kode Native Hybrid Auto-Connect berhasil!")
+          print("Suntik kode Native Hybrid + Patch Offline berhasil!")
           EOF
 
       - name: 6. Compile Android APK (Debug)
