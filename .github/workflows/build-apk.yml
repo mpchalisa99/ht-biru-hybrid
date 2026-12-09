@@ -73,6 +73,7 @@ jobs:
           pkg_name = first_line.replace("package ", "").replace(";", "").strip()
 
           # D. Tulis ulang AndroidManifest.xml lengkap dengan izin Hotspot & Foreground Service
+          app_id_token = "$" + "{applicationId}"
           manifest_xml = f'''<?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
@@ -117,7 +118,7 @@ jobs:
 
                   <provider
                       android:name="androidx.core.content.FileProvider"
-                      android:authorities="${{applicationId}}.fileprovider"
+                      android:authorities="{app_id_token}.fileprovider"
                       android:exported="false"
                       android:grantUriPermissions="true">
                       <meta-data
