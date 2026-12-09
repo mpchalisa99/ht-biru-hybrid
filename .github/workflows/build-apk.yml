@@ -1,0 +1,465 @@
+name: Build Tactical Net-Comm Hybrid APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 1. Ambil Kode Sumber dari GitHub
+        uses: actions/checkout@v4
+
+      - name: 2. Siapkan Node.js 24 & Java 21
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: 3. Install Dependensi Web & Capacitor
+        run: |
+          npm install --legacy-peer-deps
+          npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
+          npm run build
+
+      - name: 4. Inisialisasi Platform Android Capacitor
+        run: |
+          if [ ! -f "capacitor.config.json" ] && [ ! -f "capacitor.config.ts" ]; then
+            npx cap init "TACTICAL NET-COMM" "id.mil.tniau.tacticalptt" --web-dir="dist"
+          fi
+          rm -rf android
+          npx cap add android
+          npx cap sync android
+
+      - name: 5. Suntikkan Kode Native Hybrid (Hotspot Offline & Foreground Service)
+        run: |
+          python3 - << 'EOF'
+          import os, re, glob
+
+          # A. Pastikan Gradle versi 8.11.1 agar kompatibel dengan Java 21
+          wrapper_path = "android/gradle/wrapper/gradle-wrapper.properties"
+          if os.path.exists(wrapper_path):
+              with open(wrapper_path, "r") as f:
+                  content = f.read()
+              content = re.sub(r"distributionUrl=.*", "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.11.1-bin.zip", content)
+              with open(wrapper_path, "w") as f:
+                  f.write(content)
+
+          # B. Tambahkan library Java-WebSocket ke android/app/build.gradle
+          gradle_path = "android/app/build.gradle"
+          with open(gradle_path, "r") as f:
+              gradle = f.read()
+          if "Java-WebSocket" not in gradle:
+              gradle = gradle.replace(
+                  "dependencies {",
+                  "dependencies {\n    implementation 'org.java-websocket:Java-WebSocket:1.5.6'"
+              )
+          with open(gradle_path, "w") as f:
+              f.write(gradle)
+
+          # C. Deteksi otomatis lokasi dan nama package MainActivity.java
+          main_files = glob.glob("android/app/src/main/java/**/MainActivity.java", recursive=True)
+          main_activity_path = main_files[0]
+          java_dir = os.path.dirname(main_activity_path)
+
+          with open(main_activity_path, "r") as f:
+              first_line = f.readline().strip()
+          pkg_name = first_line.replace("package ", "").replace(";", "").strip()
+
+          # D. Tulis ulang AndroidManifest.xml lengkap dengan izin Hotspot & Foreground Service
+          manifest_xml = f'''<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:supportsRtl="true"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@style/AppTheme">
+
+                  <activity
+                      android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
+                      android:name=".MainActivity"
+                      android:label="@string/title_activity_main"
+                      android:theme="@style/AppTheme.NoActionBarLaunch"
+                      android:launchMode="singleTask"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".PTTForegroundService"
+                      android:enabled="true"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+
+                  <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="${{applicationId}}.fileprovider"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data
+                          android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/file_paths" />
+                  </provider>
+              </application>
+          </manifest>
+          '''
+          with open("android/app/src/main/AndroidManifest.xml", "w") as f:
+              f.write(manifest_xml)
+
+          # E. Buat PTTForegroundService.java (Anti-putus saat layar mati)
+          service_java = f'''package {pkg_name};
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.net.wifi.WifiManager;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+          import androidx.core.app.NotificationCompat;
+
+          public class PTTForegroundService extends Service {{
+              private static final String CHANNEL_ID = "TACTICAL_PTT_CHANNEL";
+              private PowerManager.WakeLock wakeLock;
+              private WifiManager.WifiLock wifiLock;
+
+              @Override
+              public void onCreate() {{
+                  super.onCreate();
+                  createNotificationChannel();
+                  PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                  if (pm != null) {{
+                      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TacticalPTT::WakeLock");
+                      wakeLock.acquire();
+                  }}
+                  WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                  if (wm != null) {{
+                      wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "TacticalPTT::WifiLock");
+                      wifiLock.acquire();
+                  }}
+              }}
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {{
+                  String callsign = intent != null ? intent.getStringExtra("callsign") : "UNIT";
+                  String mode = intent != null ? intent.getStringExtra("mode") : "HYBRID";
+                  String role = intent != null ? intent.getStringExtra("role") : "CLIENT";
+
+                  Intent notificationIntent = new Intent(this, MainActivity.class);
+                  PendingIntent pendingIntent = PendingIntent.getActivity(
+                          this, 0, notificationIntent, PendingIntent.FLAG_IMMUTABLE);
+
+                  Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+                          .setContentTitle("TACTICAL NET-COMM SUBDISRUDAL")
+                          .setContentText("AKTIF [" + mode + " | " + role + "] - ID: " + callsign)
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                          .setContentIntent(pendingIntent)
+                          .setOngoing(true)
+                          .build();
+
+                  startForeground(1001, notification);
+                  return START_STICKY;
+              }}
+
+              @Override
+              public void onDestroy() {{
+                  if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+                  if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+                  super.onDestroy();
+              }}
+
+              @Override
+              public IBinder onBind(Intent intent) {{
+                  return null;
+              }}
+
+              private void createNotificationChannel() {{
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                      NotificationChannel serviceChannel = new NotificationChannel(
+                              CHANNEL_ID,
+                              "Tactical PTT Background Channel",
+                              NotificationManager.IMPORTANCE_LOW
+                      );
+                      NotificationManager manager = getSystemService(NotificationManager.class);
+                      if (manager != null) {{
+                          manager.createNotificationChannel(serviceChannel);
+                      }}
+                  }}
+              }}
+          }}
+          '''
+          with open(os.path.join(java_dir, "PTTForegroundService.java"), "w") as f:
+              f.write(service_java)
+
+          # F. Buat MainActivity.java (Bridge Local Signaling Server & Auto-Discovery IP)
+          main_java = f'''package {pkg_name};
+
+          import android.Manifest;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.net.DhcpInfo;
+          import android.net.wifi.WifiManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.PermissionRequest;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          import org.java_websocket.WebSocket;
+          import org.java_websocket.handshake.ClientHandshake;
+          import org.java_websocket.server.WebSocketServer;
+
+          import java.net.DatagramPacket;
+          import java.net.DatagramSocket;
+          import java.net.InetAddress;
+          import java.net.InetSocketAddress;
+          import java.net.NetworkInterface;
+          import java.util.Collections;
+          import java.util.List;
+
+          public class MainActivity extends BridgeActivity {{
+              private LocalSignalingServer localWsServer;
+              private DatagramSocket udpSocket;
+              private boolean isUdpRunning = false;
+
+              @Override
+              public void onCreate(Bundle savedInstanceState) {{
+                  super.onCreate(savedInstanceState);
+                  requestTacticalPermissions();
+                  setupWebViewBridge();
+              }}
+
+              private void requestTacticalPermissions() {{
+                  String[] permissions = new String[]{{
+                          Manifest.permission.RECORD_AUDIO,
+                          Manifest.permission.ACCESS_FINE_LOCATION,
+                          Manifest.permission.ACCESS_WIFI_STATE
+                  }};
+                  ActivityCompat.requestPermissions(this, permissions, 101);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {{
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                              != PackageManager.PERMISSION_GRANTED) {{
+                          ActivityCompat.requestPermissions(this, new String[]{{Manifest.permission.POST_NOTIFICATIONS}}, 102);
+                      }}
+                  }}
+              }}
+
+              private void setupWebViewBridge() {{
+                  WebView webView = getBridge().getWebView();
+                  WebSettings settings = webView.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  settings.setMediaPlaybackRequiresUserGesture(false);
+
+                  webView.addJavascriptInterface(new TacticalAndroidBridge(), "AndroidBridge");
+
+                  webView.setWebChromeClient(new WebChromeClient() {{
+                      @Override
+                      public void onPermissionRequest(final PermissionRequest request) {{
+                          runOnUiThread(() -> request.grant(request.getResources()));
+                      }}
+                  }});
+              }}
+
+              public class TacticalAndroidBridge {{
+                  @JavascriptInterface
+                  public String startLocalMasterServer(int wsPort, int udpPort) {{
+                      try {{
+                          if (localWsServer != null) {{
+                              localWsServer.stop();
+                          }}
+                          localWsServer = new LocalSignalingServer(new InetSocketAddress("0.0.0.0", wsPort));
+                          localWsServer.setReuseAddr(true);
+                          localWsServer.start();
+                          startUdpResponder(udpPort);
+                          return getLocalIpAddress();
+                      }} catch (Exception e) {{
+                          return "ERR:" + e.getMessage();
+                      }}
+                  }}
+
+                  @JavascriptInterface
+                  public String discoverMasterIp() {{
+                      try {{
+                          WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                          if (wm != null) {{
+                              DhcpInfo dhcp = wm.getDhcpInfo();
+                              if (dhcp != null && dhcp.gateway != 0) {{
+                                  int ip = dhcp.gateway;
+                                  String gatewayIp = (ip & 0xFF) + "." + ((ip >> 8) & 0xFF) + "."
+                                          + ((ip >> 16) & 0xFF) + "." + ((ip >> 24) & 0xFF);
+                                  if (!gatewayIp.equals("0.0.0.0")) {{
+                                      return gatewayIp;
+                                  }}
+                              }}
+                          }}
+                      }} catch (Exception ignored) {{}}
+
+                      try (DatagramSocket socket = new DatagramSocket()) {{
+                          socket.setBroadcast(true);
+                          socket.setSoTimeout(2000);
+                          byte[] sendData = "DISKOMLEK_NET_PING".getBytes();
+                          DatagramPacket sendPacket = new DatagramPacket(
+                                  sendData, sendData.length, InetAddress.getByName("255.255.255.255"), 8888);
+                          socket.send(sendPacket);
+
+                          byte[] recvBuf = new byte[256];
+                          DatagramPacket receivePacket = new DatagramPacket(recvBuf, recvBuf.length);
+                          socket.receive(receivePacket);
+                          String reply = new String(receivePacket.getData(), 0, receivePacket.getLength()).trim();
+                          if (reply.startsWith("MASTER_IP:")) {{
+                              return reply.replace("MASTER_IP:", "");
+                          }}
+                      }} catch (Exception ignored) {{}}
+
+                      return "192.168.43.1";
+                  }}
+
+                  @JavascriptInterface
+                  public void startForegroundPTTService(String callsign, String mode, String role) {{
+                      Intent serviceIntent = new Intent(MainActivity.this, PTTForegroundService.class);
+                      serviceIntent.putExtra("callsign", callsign);
+                      serviceIntent.putExtra("mode", mode);
+                      serviceIntent.putExtra("role", role);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                          startForegroundService(serviceIntent);
+                      }} else {{
+                          startService(serviceIntent);
+                      }}
+                  }}
+
+                  @JavascriptInterface
+                  public void stopForegroundPTTService() {{
+                      Intent serviceIntent = new Intent(MainActivity.this, PTTForegroundService.class);
+                      stopService(serviceIntent);
+                      stopLocalServers();
+                  }}
+              }}
+
+              private void startUdpResponder(final int port) {{
+                  isUdpRunning = true;
+                  new Thread(() -> {{
+                      try {{
+                          udpSocket = new DatagramSocket(port, InetAddress.getByName("0.0.0.0"));
+                          udpSocket.setBroadcast(true);
+                          byte[] buf = new byte[256];
+                          while (isUdpRunning) {{
+                              DatagramPacket packet = new DatagramPacket(buf, buf.length);
+                              udpSocket.receive(packet);
+                              String msg = new String(packet.getData(), 0, packet.getLength()).trim();
+                              if ("DISKOMLEK_NET_PING".equals(msg)) {{
+                                  String myIp = "MASTER_IP:" + getLocalIpAddress();
+                                  byte[] reply = myIp.getBytes();
+                                  DatagramPacket replyPacket = new DatagramPacket(
+                                          reply, reply.length, packet.getAddress(), packet.getPort());
+                                  udpSocket.send(replyPacket);
+                              }}
+                          }}
+                      }} catch (Exception ignored) {{}}
+                  }}).start();
+              }}
+
+              private void stopLocalServers() {{
+                  isUdpRunning = false;
+                  if (udpSocket != null && !udpSocket.isClosed()) {{
+                      udpSocket.close();
+                  }}
+                  try {{
+                      if (localWsServer != null) {{
+                          localWsServer.stop();
+                          localWsServer = null;
+                      }}
+                  }} catch (Exception ignored) {{}}
+              }}
+
+              private String getLocalIpAddress() {{
+                  try {{
+                      List<NetworkInterface> interfaces = Collections.list(NetworkInterface.getNetworkInterfaces());
+                      for (NetworkInterface intf : interfaces) {{
+                          List<InetAddress> addrs = Collections.list(intf.getInetAddresses());
+                          for (InetAddress addr : addrs) {{
+                              if (!addr.isLoopbackAddress() && addr.getHostAddress() != null
+                                      && addr.getHostAddress().indexOf(':') < 0) {{
+                                  return addr.getHostAddress();
+                              }}
+                          }}
+                      }}
+                  }} catch (Exception ignored) {{}}
+                  return "192.168.43.1";
+              }}
+
+              private static class LocalSignalingServer extends WebSocketServer {{
+                  public LocalSignalingServer(InetSocketAddress address) {{
+                      super(address);
+                  }}
+                  @Override public void onOpen(WebSocket conn, ClientHandshake handshake) {{}}
+                  @Override public void onClose(WebSocket conn, int code, String reason, boolean remote) {{}}
+                  @Override public void onMessage(WebSocket conn, String message) {{
+                      for (WebSocket client : getConnections()) {{
+                          if (client != conn && client.isOpen()) {{
+                              client.send(message);
+                          }}
+                      }}
+                  }}
+                  @Override public void onError(WebSocket conn, Exception ex) {{}}
+                  @Override public void onStart() {{}}
+              }}
+
+              @Override
+              public void onDestroy() {{
+                  stopLocalServers();
+                  super.onDestroy();
+              }}
+          }}
+          '''
+          with open(main_activity_path, "w") as f:
+              f.write(main_java)
+
+          print("Suntik kode Native Hybrid Android berhasil!")
+          EOF
+
+      - name: 6. Compile Android APK (Debug)
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: 7. Upload Hasil APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: TACTICAL-NET-COMM-HYBRID-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
