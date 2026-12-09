@@ -37,7 +37,7 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: 5. Suntikkan Kode Native Hybrid & Ikon Aplikasi Kustom
+      - name: 5. Suntikkan Kode Native Hybrid, Ikon, & Izin Kamera QR
         run: |
           pip install pillow
           python3 - << 'EOF'
@@ -47,7 +47,6 @@ jobs:
           # A. Ganti Ikon Launcher APK jika file icon.png tersedia
           if os.path.exists("icon.png"):
               img = Image.open("icon.png").convert("RGBA")
-              # Hapus adaptive icon bawaan Capacitor agar tidak menimpa gambar kustom
               anydpi_dir = "android/app/src/main/res/mipmap-anydpi-v26"
               if os.path.exists(anydpi_dir):
                   shutil.rmtree(anydpi_dir)
@@ -66,7 +65,7 @@ jobs:
                   resized.save(os.path.join(target_dir, "ic_launcher.png"), "PNG")
                   resized.save(os.path.join(target_dir, "ic_launcher_round.png"), "PNG")
                   resized.save(os.path.join(target_dir, "ic_launcher_foreground.png"), "PNG")
-              print("Ikon kustom icon.png berhasil dipasang ke semua resolusi!")
+              print("Ikon kustom icon.png berhasil dipasang!")
 
           # B. Tambahkan library Java-WebSocket ke android/app/build.gradle
           gradle_path = "android/app/build.gradle"
@@ -89,7 +88,7 @@ jobs:
               first_line = f.readline().strip()
           pkg_name = first_line.replace("package ", "").replace(";", "").strip()
 
-          # D. Tulis ulang AndroidManifest.xml lengkap dengan izin Hotspot & Foreground Service
+          # D. Tulis ulang AndroidManifest.xml lengkap dengan izin KAMERA, Hotspot & Foreground Service
           app_id_token = "$" + "{applicationId}"
           manifest_xml = f'''<?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -98,12 +97,16 @@ jobs:
               <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
               <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
               <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+              <uses-permission android:name="android.permission.CAMERA" />
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
               <uses-permission android:name="android.permission.WAKE_LOCK" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
 
               <application
                   android:allowBackup="true"
@@ -148,7 +151,7 @@ jobs:
           with open("android/app/src/main/AndroidManifest.xml", "w") as f:
               f.write(manifest_xml)
 
-          # E. Buat PTTForegroundService.java (Anti-putus saat layar mati)
+          # E. Buat PTTForegroundService.java
           service_java = f'''package {pkg_name};
 
           import android.app.Notification;
@@ -237,7 +240,7 @@ jobs:
           with open(os.path.join(java_dir, "PTTForegroundService.java"), "w") as f:
               f.write(service_java)
 
-          # F. Buat MainActivity.java (Bridge Local Signaling Server & Auto-Discovery IP)
+          # F. Buat MainActivity.java dengan izin Kamera & Mikrofon WebView
           main_java = f'''package {pkg_name};
 
           import android.Manifest;
@@ -283,6 +286,7 @@ jobs:
 
               private void requestTacticalPermissions() {{
                   String[] permissions = new String[]{{
+                          Manifest.permission.CAMERA,
                           Manifest.permission.RECORD_AUDIO,
                           Manifest.permission.ACCESS_FINE_LOCATION,
                           Manifest.permission.ACCESS_WIFI_STATE
@@ -467,7 +471,7 @@ jobs:
           with open(main_activity_path, "w") as f:
               f.write(main_java)
 
-          print("Suntik kode Native Hybrid Android berhasil!")
+          print("Suntik kode Native Hybrid Android & Izin Kamera berhasil!")
           EOF
 
       - name: 6. Compile Android APK (Debug)
