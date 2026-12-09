@@ -28,16 +28,24 @@ jobs:
           npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
           npm run build
 
-      - name: 4. Inisialisasi Platform Android Capacitor
+      - name: 4. Inisialisasi Platform Android Capacitor (HTTP Scheme)
         run: |
-          if [ ! -f "capacitor.config.json" ] && [ ! -f "capacitor.config.ts" ]; then
-            npx cap init "TACTICAL NET-COMM" "id.mil.tniau.tacticalptt" --web-dir="dist"
-          fi
+          cat << 'EOF' > capacitor.config.json
+          {
+            "appId": "id.mil.tniau.tacticalptt",
+            "appName": "TACTICAL NET-COMM",
+            "webDir": "dist",
+            "server": {
+              "androidScheme": "http",
+              "cleartext": true
+            }
+          }
+          EOF
           rm -rf android
           npx cap add android
           npx cap sync android
 
-      - name: 5. Suntikkan Kode Native Hybrid, Ikon, & Izin Kamera QR
+      - name: 5. Suntikkan Kode Native Hybrid (Fix Local IP & Mixed Content)
         run: |
           pip install pillow
           python3 - << 'EOF'
@@ -65,7 +73,6 @@ jobs:
                   resized.save(os.path.join(target_dir, "ic_launcher.png"), "PNG")
                   resized.save(os.path.join(target_dir, "ic_launcher_round.png"), "PNG")
                   resized.save(os.path.join(target_dir, "ic_launcher_foreground.png"), "PNG")
-              print("Ikon kustom icon.png berhasil dipasang!")
 
           # B. Tambahkan library Java-WebSocket ke android/app/build.gradle
           gradle_path = "android/app/build.gradle"
@@ -79,7 +86,7 @@ jobs:
           with open(gradle_path, "w") as f:
               f.write(gradle)
 
-          # C. Deteksi otomatis lokasi dan nama package MainActivity.java
+          # C. Deteksi lokasi MainActivity.java
           main_files = glob.glob("android/app/src/main/java/**/MainActivity.java", recursive=True)
           main_activity_path = main_files[0]
           java_dir = os.path.dirname(main_activity_path)
@@ -88,7 +95,7 @@ jobs:
               first_line = f.readline().strip()
           pkg_name = first_line.replace("package ", "").replace(";", "").strip()
 
-          # D. Tulis ulang AndroidManifest.xml lengkap dengan izin KAMERA, Hotspot & Foreground Service
+          # D. Tulis ulang AndroidManifest.xml
           app_id_token = "$" + "{applicationId}"
           manifest_xml = f'''<?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -240,14 +247,18 @@ jobs:
           with open(os.path.join(java_dir, "PTTForegroundService.java"), "w") as f:
               f.write(service_java)
 
-          # F. Buat MainActivity.java dengan izin Kamera & Mikrofon WebView
+          # F. Buat MainActivity.java (Prioritas IP 192.168.x.x & Mixed Content Always Allow)
           main_java = f'''package {pkg_name};
 
           import android.Manifest;
           import android.content.Context;
           import android.content.Intent;
           import android.content.pm.PackageManager;
+          import android.net.ConnectivityManager;
           import android.net.DhcpInfo;
+          import android.net.Network;
+          import android.net.NetworkCapabilities;
+          import android.net.NetworkRequest;
           import android.net.wifi.WifiManager;
           import android.os.Build;
           import android.os.Bundle;
@@ -281,7 +292,26 @@ jobs:
               public void onCreate(Bundle savedInstanceState) {{
                   super.onCreate(savedInstanceState);
                   requestTacticalPermissions();
+                  bindProcessToWifi();
                   setupWebViewBridge();
+              }}
+
+              // Paksa Android mengarahkan jalur socket aplikasi ke Wi-Fi meski tanpa internet
+              private void bindProcessToWifi() {{
+                  try {{
+                      ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                      if (cm != null) {{
+                          NetworkRequest req = new NetworkRequest.Builder()
+                                  .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                                  .build();
+                          cm.requestNetwork(req, new ConnectivityManager.NetworkCallback() {{
+                              @Override
+                              public void onAvailable(Network network) {{
+                                  cm.bindProcessToNetwork(network);
+                              }}
+                          }});
+                      }}
+                  }} catch (Exception ignored) {{}}
               }}
 
               private void requestTacticalPermissions() {{
@@ -306,6 +336,7 @@ jobs:
                   settings.setJavaScriptEnabled(true);
                   settings.setDomStorageEnabled(true);
                   settings.setMediaPlaybackRequiresUserGesture(false);
+                  settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
 
                   webView.addJavascriptInterface(new TacticalAndroidBridge(), "AndroidBridge");
 
@@ -353,7 +384,7 @@ jobs:
 
                       try (DatagramSocket socket = new DatagramSocket()) {{
                           socket.setBroadcast(true);
-                          socket.setSoTimeout(2000);
+                          socket.setSoTimeout(1500);
                           byte[] sendData = "DISKOMLEK_NET_PING".getBytes();
                           DatagramPacket sendPacket = new DatagramPacket(
                                   sendData, sendData.length, InetAddress.getByName("255.255.255.255"), 8888);
@@ -428,20 +459,28 @@ jobs:
                   }} catch (Exception ignored) {{}}
               }}
 
+              // Prioritaskan IP lokal Wi-Fi/Hotspot (192.168.x.x) daripada IP seluler
               private String getLocalIpAddress() {{
+                  String fallbackIp = "192.168.43.1";
                   try {{
                       List<NetworkInterface> interfaces = Collections.list(NetworkInterface.getNetworkInterfaces());
                       for (NetworkInterface intf : interfaces) {{
+                          String name = intf.getName().toLowerCase();
+                          if (name.contains("rmnet") || name.contains("ccmni") || name.contains("dummy")) continue;
                           List<InetAddress> addrs = Collections.list(intf.getInetAddresses());
                           for (InetAddress addr : addrs) {{
                               if (!addr.isLoopbackAddress() && addr.getHostAddress() != null
                                       && addr.getHostAddress().indexOf(':') < 0) {{
-                                  return addr.getHostAddress();
+                                  String ip = addr.getHostAddress();
+                                  if (ip.startsWith("192.168.")) {{
+                                      return ip;
+                                  }}
+                                  fallbackIp = ip;
                               }}
                           }}
                       }}
                   }} catch (Exception ignored) {{}}
-                  return "192.168.43.1";
+                  return fallbackIp;
               }}
 
               private static class LocalSignalingServer extends WebSocketServer {{
@@ -471,7 +510,7 @@ jobs:
           with open(main_activity_path, "w") as f:
               f.write(main_java)
 
-          print("Suntik kode Native Hybrid Android & Izin Kamera berhasil!")
+          print("Suntik kode Native Hybrid Android (Fix Local Wi-Fi Routing) berhasil!")
           EOF
 
       - name: 6. Compile Android APK (Debug)
