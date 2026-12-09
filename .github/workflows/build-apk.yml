@@ -28,7 +28,7 @@ jobs:
           npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
           npm run build
 
-      - name: 4. Inisialisasi Platform Android Capacitor (HTTP Scheme)
+      - name: 4. Inisialisasi Platform Android Capacitor
         run: |
           cat << 'EOF' > capacitor.config.json
           {
@@ -45,7 +45,7 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: 5. Suntikkan Kode Native Hybrid (Fix Local IP & Mixed Content)
+      - name: 5. Suntikkan Kode Native Hybrid (Auto-Connect Hotspot Tanpa Internet)
         run: |
           pip install pillow
           python3 - << 'EOF'
@@ -247,7 +247,7 @@ jobs:
           with open(os.path.join(java_dir, "PTTForegroundService.java"), "w") as f:
               f.write(service_java)
 
-          # F. Buat MainActivity.java (Prioritas IP 192.168.x.x & Mixed Content Always Allow)
+          # F. Buat MainActivity.java dengan LinkProperties Gateway Auto-Discovery
           main_java = f'''package {pkg_name};
 
           import android.Manifest;
@@ -255,11 +255,11 @@ jobs:
           import android.content.Intent;
           import android.content.pm.PackageManager;
           import android.net.ConnectivityManager;
-          import android.net.DhcpInfo;
+          import android.net.LinkProperties;
           import android.net.Network;
           import android.net.NetworkCapabilities;
           import android.net.NetworkRequest;
-          import android.net.wifi.WifiManager;
+          import android.net.RouteInfo;
           import android.os.Build;
           import android.os.Bundle;
           import android.webkit.JavascriptInterface;
@@ -277,6 +277,7 @@ jobs:
 
           import java.net.DatagramPacket;
           import java.net.DatagramSocket;
+          import java.net.Inet4Address;
           import java.net.InetAddress;
           import java.net.InetSocketAddress;
           import java.net.NetworkInterface;
@@ -296,7 +297,6 @@ jobs:
                   setupWebViewBridge();
               }}
 
-              // Paksa Android mengarahkan jalur socket aplikasi ke Wi-Fi meski tanpa internet
               private void bindProcessToWifi() {{
                   try {{
                       ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -351,14 +351,16 @@ jobs:
               public class TacticalAndroidBridge {{
                   @JavascriptInterface
                   public String startLocalMasterServer(int wsPort, int udpPort) {{
+                      int targetWsPort = (wsPort > 0) ? wsPort : 8080;
+                      int targetUdpPort = (udpPort > 0) ? udpPort : 8888;
                       try {{
                           if (localWsServer != null) {{
                               localWsServer.stop();
                           }}
-                          localWsServer = new LocalSignalingServer(new InetSocketAddress("0.0.0.0", wsPort));
+                          localWsServer = new LocalSignalingServer(new InetSocketAddress("0.0.0.0", targetWsPort));
                           localWsServer.setReuseAddr(true);
                           localWsServer.start();
-                          startUdpResponder(udpPort);
+                          startUdpResponder(targetUdpPort);
                           return getLocalIpAddress();
                       }} catch (Exception e) {{
                           return "ERR:" + e.getMessage();
@@ -367,21 +369,30 @@ jobs:
 
                   @JavascriptInterface
                   public String discoverMasterIp() {{
+                      // Metode 1: Baca langsung IP Gateway Wi-Fi via LinkProperties (Akurat di Android 10-15)
                       try {{
-                          WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-                          if (wm != null) {{
-                              DhcpInfo dhcp = wm.getDhcpInfo();
-                              if (dhcp != null && dhcp.gateway != 0) {{
-                                  int ip = dhcp.gateway;
-                                  String gatewayIp = (ip & 0xFF) + "." + ((ip >> 8) & 0xFF) + "."
-                                          + ((ip >> 16) & 0xFF) + "." + ((ip >> 24) & 0xFF);
-                                  if (!gatewayIp.equals("0.0.0.0")) {{
-                                      return gatewayIp;
+                          ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                          if (cm != null) {{
+                              for (Network net : cm.getAllNetworks()) {{
+                                  NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                                  if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {{
+                                      LinkProperties lp = cm.getLinkProperties(net);
+                                      if (lp != null) {{
+                                          for (RouteInfo route : lp.getRoutes()) {{
+                                              if (route.isDefaultRoute() && route.getGateway() instanceof Inet4Address) {{
+                                                  String gw = route.getGateway().getHostAddress();
+                                                  if (gw != null && !gw.equals("0.0.0.0")) {{
+                                                      return gw;
+                                                  }}
+                                              }}
+                                          }}
+                                      }}
                                   }}
                               }}
                           }}
                       }} catch (Exception ignored) {{}}
 
+                      // Metode 2: UDP Broadcast jika memakai Router Wi-Fi terpisah
                       try (DatagramSocket socket = new DatagramSocket()) {{
                           socket.setBroadcast(true);
                           socket.setSoTimeout(1500);
@@ -459,28 +470,31 @@ jobs:
                   }} catch (Exception ignored) {{}}
               }}
 
-              // Prioritaskan IP lokal Wi-Fi/Hotspot (192.168.x.x) daripada IP seluler
               private String getLocalIpAddress() {{
-                  String fallbackIp = "192.168.43.1";
+                  String hotspotIp = null;
+                  String wifiIp = null;
                   try {{
                       List<NetworkInterface> interfaces = Collections.list(NetworkInterface.getNetworkInterfaces());
                       for (NetworkInterface intf : interfaces) {{
                           String name = intf.getName().toLowerCase();
-                          if (name.contains("rmnet") || name.contains("ccmni") || name.contains("dummy")) continue;
+                          if (name.contains("rmnet") || name.contains("ccmni") || name.contains("dummy") || name.contains("lo")) continue;
                           List<InetAddress> addrs = Collections.list(intf.getInetAddresses());
                           for (InetAddress addr : addrs) {{
                               if (!addr.isLoopbackAddress() && addr.getHostAddress() != null
                                       && addr.getHostAddress().indexOf(':') < 0) {{
                                   String ip = addr.getHostAddress();
-                                  if (ip.startsWith("192.168.")) {{
-                                      return ip;
+                                  if (name.contains("ap") || name.contains("swlan") || name.contains("rndis")) {{
+                                      hotspotIp = ip;
+                                  }} else if (name.contains("wlan")) {{
+                                      wifiIp = ip;
                                   }}
-                                  fallbackIp = ip;
                               }}
                           }}
                       }}
                   }} catch (Exception ignored) {{}}
-                  return fallbackIp;
+                  if (hotspotIp != null) return hotspotIp;
+                  if (wifiIp != null) return wifiIp;
+                  return "192.168.43.1";
               }}
 
               private static class LocalSignalingServer extends WebSocketServer {{
@@ -510,7 +524,7 @@ jobs:
           with open(main_activity_path, "w") as f:
               f.write(main_java)
 
-          print("Suntik kode Native Hybrid Android (Fix Local Wi-Fi Routing) berhasil!")
+          print("Suntik kode Native Hybrid Auto-Connect berhasil!")
           EOF
 
       - name: 6. Compile Android APK (Debug)
