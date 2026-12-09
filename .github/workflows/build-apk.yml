@@ -40,18 +40,9 @@ jobs:
       - name: 5. Suntikkan Kode Native Hybrid (Hotspot Offline & Foreground Service)
         run: |
           python3 - << 'EOF'
-          import os, re, glob
+          import os, glob
 
-          # A. Pastikan Gradle versi 8.11.1 agar kompatibel dengan Java 21
-          wrapper_path = "android/gradle/wrapper/gradle-wrapper.properties"
-          if os.path.exists(wrapper_path):
-              with open(wrapper_path, "r") as f:
-                  content = f.read()
-              content = re.sub(r"distributionUrl=.*", "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.11.1-bin.zip", content)
-              with open(wrapper_path, "w") as f:
-                  f.write(content)
-
-          # B. Tambahkan library Java-WebSocket ke android/app/build.gradle
+          # A. Tambahkan library Java-WebSocket ke android/app/build.gradle
           gradle_path = "android/app/build.gradle"
           with open(gradle_path, "r") as f:
               gradle = f.read()
@@ -63,7 +54,7 @@ jobs:
           with open(gradle_path, "w") as f:
               f.write(gradle)
 
-          # C. Deteksi otomatis lokasi dan nama package MainActivity.java
+          # B. Deteksi otomatis lokasi dan nama package MainActivity.java
           main_files = glob.glob("android/app/src/main/java/**/MainActivity.java", recursive=True)
           main_activity_path = main_files[0]
           java_dir = os.path.dirname(main_activity_path)
@@ -72,7 +63,7 @@ jobs:
               first_line = f.readline().strip()
           pkg_name = first_line.replace("package ", "").replace(";", "").strip()
 
-          # D. Tulis ulang AndroidManifest.xml lengkap dengan izin Hotspot & Foreground Service
+          # C. Tulis ulang AndroidManifest.xml lengkap dengan izin Hotspot & Foreground Service
           app_id_token = "$" + "{applicationId}"
           manifest_xml = f'''<?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -131,7 +122,7 @@ jobs:
           with open("android/app/src/main/AndroidManifest.xml", "w") as f:
               f.write(manifest_xml)
 
-          # E. Buat PTTForegroundService.java (Anti-putus saat layar mati)
+          # D. Buat PTTForegroundService.java (Anti-putus saat layar mati)
           service_java = f'''package {pkg_name};
 
           import android.app.Notification;
@@ -220,7 +211,7 @@ jobs:
           with open(os.path.join(java_dir, "PTTForegroundService.java"), "w") as f:
               f.write(service_java)
 
-          # F. Buat MainActivity.java (Bridge Local Signaling Server & Auto-Discovery IP)
+          # E. Buat MainActivity.java (Bridge Local Signaling Server & Auto-Discovery IP)
           main_java = f'''package {pkg_name};
 
           import android.Manifest;
